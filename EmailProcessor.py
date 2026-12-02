@@ -62,6 +62,7 @@ _CONFIG_DEFAULTS = {
     "NO_PDF_LABEL": "Not_Invoices",
     "MIN_EMBEDDED_TEXT_CHARS": 40,
     "POSTFIX_VENDORS": "",
+    "LOG_MAX_SIZE_KB": 1024,            # 0 = never split the log file
 }
 _config_changed = False
 for _key, _value in _CONFIG_DEFAULTS.items():
@@ -176,6 +177,7 @@ class EmailProcessor:
             self.valid_invoice_flags = {} # dictionary to track if an invoice is valid per uid
             self.state_lock = threading.RLock()
             self.email_executor = None
+            self._start_log_writer()
 
             # GUI -----------------------------------------------------------------
             # Pewter deliberately uses a restrained steel / blue-gray palette.  The
@@ -642,6 +644,51 @@ class EmailProcessor:
             console_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
             c_scrollbar.config(command=console_text.yview)
 
+            # Log tab --------------------------------------------------------------
+            # Read-only view of the on-disk log file (newest entries at the top).
+            log_tab = tk.Frame(notebook, bg=self.palette["console"])
+            notebook.add(log_tab, text="  Log  ")
+            log_file_header = tk.Frame(log_tab, bg=self.palette["console"])
+            log_file_header.pack(fill=tk.X, padx=12, pady=(10, 3))
+            tk.Label(
+                log_file_header, text="Log file", bg=self.palette["console"],
+                fg="#FFFFFF", font=("Segoe UI Semibold", 11),
+            ).pack(side=tk.LEFT)
+            self.log_view_path_var = tk.StringVar(value=str(config.get("LOG_FILE", "")))
+            tk.Label(
+                log_file_header, textvariable=self.log_view_path_var,
+                bg=self.palette["console"], fg="#8FA3AA", font=("Segoe UI", 8),
+            ).pack(side=tk.LEFT, padx=(10, 0))
+            open_log_button = make_action_button(
+                log_file_header, "Open Log", self.open_log_file, compact=True)
+            open_log_button.pack(side=tk.RIGHT)
+            add_tip(open_log_button, "Open the log file with the Windows default text editor.")
+            open_log_folder_button = make_action_button(
+                log_file_header, "Open Log Folder",
+                lambda: self.open_folder(os.path.dirname(str(config.get("LOG_FILE", "") or ""))),
+                compact=True)
+            open_log_folder_button.pack(side=tk.RIGHT, padx=(0, 6))
+            add_tip(open_log_folder_button, "Open the folder holding the current log and older 'Log until <date>' files.")
+            log_view_body = tk.Frame(log_tab, bg=self.palette["console"])
+            log_view_body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+            l_scrollbar = ttk.Scrollbar(log_view_body, orient="vertical")
+            l_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            self.log_view_text = tk.Text(
+                log_view_body, yscrollcommand=l_scrollbar.set,
+                bg=self.palette["console"], fg=self.palette["console_text"],
+                insertbackground="#FFFFFF", selectbackground="#38505A",
+                font=("Consolas", 9), relief=tk.FLAT, padx=10, pady=8,
+                state=tk.DISABLED,
+            )
+            self.log_view_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            l_scrollbar.config(command=self.log_view_text.yview)
+            # Reload from disk whenever the Log tab is opened.
+            notebook.bind(
+                "<<NotebookTabChanged>>",
+                lambda _e: self.load_log_view() if notebook.select() == str(log_tab) else None,
+                add="+",
+            )
+
             # Settings tab ---------------------------------------------------------
             settings_tab = tk.Frame(notebook, bg=self.palette["bg"])
             notebook.add(settings_tab, text="  Settings  ")
@@ -677,6 +724,7 @@ class EmailProcessor:
             settings = {
                 "APC_USER": tk.StringVar(value=config.get("APC_USER", "")),
                 "LOG_FILE": tk.StringVar(value=config.get("LOG_FILE", "")),
+                "LOG_MAX_SIZE_KB": tk.IntVar(value=config.get("LOG_MAX_SIZE_KB", 1024)),
                 "INVOICE_FOLDER": tk.StringVar(value=config.get("INVOICE_FOLDER", "")),
                 "TEMPLATE_FOLDER": tk.StringVar(value=config.get("TEMPLATE_FOLDER", "")),
                 "OCR_TEMPLATE_FOLDER": tk.StringVar(value=config.get("OCR_TEMPLATE_FOLDER", "")),
@@ -707,7 +755,8 @@ class EmailProcessor:
 
             setting_meta = {
                 "APC_USER": ("Fallback account user", "Used by alert-email helpers that run without the active session."),
-                "LOG_FILE": ("Log file", "Plain-text activity log written alongside the on-screen activity panel."),
+                "LOG_FILE": ("Log file", "Plain-text activity log written alongside the on-screen activity panel. Newest entries are written at the top."),
+                "LOG_MAX_SIZE_KB": ("Log size limit (KB)", "When the log reaches this size it is saved as 'Log until <date>.txt' next to it and a fresh log is started. 0 = never split."),
                 "INVOICE_FOLDER": ("Invoice folder", "Where processed PDF files are saved."),
                 "TEMPLATE_FOLDER": ("Text templates", "Automatic templates for PDFs that contain embedded text."),
                 "OCR_TEMPLATE_FOLDER": ("OCR templates", "Human-confirmed fuzzy templates for scan-only PDFs."),
@@ -738,7 +787,7 @@ class EmailProcessor:
             setting_groups = [
                 ("Files & Templates", [
                     "INVOICE_FOLDER", "TEMPLATE_FOLDER", "OCR_TEMPLATE_FOLDER",
-                    "STATEMENT_FOLDER", "STATEMENT_TEMPLATE_FOLDER", "LOG_FILE",
+                    "STATEMENT_FOLDER", "STATEMENT_TEMPLATE_FOLDER", "LOG_FILE", "LOG_MAX_SIZE_KB",
                 ]),
                 ("Email & Routing", [
                     "RECEIVER_EMAIL", "SCANNER_EMAIL", "NO_PDF_LABEL", "APC_USER",
@@ -823,6 +872,9 @@ class EmailProcessor:
                         raise ValueError("EMAIL_WORKERS must be between 1 and 10")
                     if int(new_values.get("MIN_EMBEDDED_TEXT_CHARS", 40)) < 1:
                         raise ValueError("MIN_EMBEDDED_TEXT_CHARS must be at least 1")
+                    log_limit = int(new_values.get("LOG_MAX_SIZE_KB", 1024))
+                    if log_limit != 0 and log_limit < 50:
+                        raise ValueError("LOG_MAX_SIZE_KB must be 0 (never split) or at least 50")
                     config.update(new_values)
                     with open(self.CONFIG_PATH, "w", encoding="utf-8") as f:
                         json.dump(config, f, indent=2)
@@ -837,6 +889,7 @@ class EmailProcessor:
                             os.makedirs(folder, exist_ok=True)
                     self.rectangulator_handler.refresh_config()
                     self.refresh_template_manager()
+                    self.log_view_path_var.set(str(config.get("LOG_FILE", "")))
                     messagebox.showinfo("Settings", "Settings saved successfully.")
                 except Exception as e:
                     messagebox.showerror("Settings", f"Failed to save settings: {e}")
@@ -1160,8 +1213,9 @@ class EmailProcessor:
         for folder in (self.TEMPLATE_FOLDER, self.OCR_TEMPLATE_FOLDER, self.STATEMENT_TEMPLATE_FOLDER, self.STATEMENT_FOLDER, self.INVOICE_FOLDER):
             if folder:
                 os.makedirs(folder, exist_ok=True)
-        with open(config["LOG_FILE"], "a", encoding="utf-8") as file:
-            file.write("\n\n")
+        # Blank lines separate sessions. Because the file is newest-first, this
+        # ends up just below everything logged during the new session.
+        self._write_log_file("\n\n")
         self.log("Connecting...", tag="dgreen")
         self.processor_running = True
         self.ui(self.button_startup)
@@ -1509,6 +1563,17 @@ class EmailProcessor:
         except Exception:
             pass
 
+    @staticmethod
+    def move_file(src, dst):
+        """Move a file, even between drive letters.
+
+        os.rename only works within one volume, and Windows treats mapped drives
+        (e.g. T: pointing at a folder on S:) as separate volumes even when they
+        are the same share. shutil.move renames when it can and otherwise falls
+        back to copy-then-delete.
+        """
+        shutil.move(src, dst)
+
     def open_folder(self, folder):
         try:
             folder = str(folder or "").strip()
@@ -1597,7 +1662,7 @@ class EmailProcessor:
                     self.valid_invoice_flags[mail] = True
                     self.record_document_history(document_hash, True, True, True, os.path.basename(new_filepath), new_filepath)
                     continue
-                os.rename(filepath, new_filepath)
+                self.move_file(filepath, new_filepath)
                 new_name = os.path.basename(new_filepath)
                 self.gui_queue.put((0, "NEW", mail, subject, new_name, new_filepath))
                 self.gui_queue.put((0, "STATUS", f"{mail}_{new_name}", "saved", new_name, new_filepath))
@@ -1641,8 +1706,25 @@ class EmailProcessor:
         except Exception as e:
             self.log(f"An error occurred while processing the queue: {e}", tag="red", send_email=True)
 
+    def _drain_log_view_pending(self):
+        if getattr(self, "_log_view_needs_reload", False):
+            # The file was reordered or split; rebuild the Log tab from disk.
+            self._log_view_needs_reload = False
+            self.load_log_view()
+            return
+        chunks = []
+        while True:
+            try:
+                chunks.append(self._log_view_pending.get_nowait())
+            except queue.Empty:
+                break
+        if chunks:
+            # Each chunk is already newest-first; later chunks are newer.
+            self._prepend_log_view("".join(reversed(chunks)))
+
     def process_queue(self):
         try:
+            self._drain_log_view_pending()
             if not self.gui_queue.empty() and not self.gui_busy:
                 task = self.gui_queue.get()[1:]
                 task_type = task[0]
@@ -1709,7 +1791,7 @@ class EmailProcessor:
                         if os.path.exists(filepath):
                             os.remove(filepath)
                     else:
-                        os.rename(filepath, new_filepath)
+                        self.move_file(filepath, new_filepath)
                     new_name = os.path.basename(new_filepath)
                     self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", new_name, new_filepath))
                     self.valid_invoice_flags[mail] = True
@@ -1775,7 +1857,7 @@ class EmailProcessor:
                         os.remove(filepath)
                 else:
                     os.makedirs(os.path.dirname(new_filepath), exist_ok=True)
-                    os.rename(filepath, new_filepath)
+                    self.move_file(filepath, new_filepath)
                 new_name = os.path.basename(new_filepath)
                 self.valid_invoice_flags[mail] = True
                 self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", new_name, new_filepath))
@@ -1807,7 +1889,7 @@ class EmailProcessor:
                         if os.path.exists(filepath):
                             os.remove(filepath)
                     else:
-                        os.rename(filepath, target_path)
+                        self.move_file(filepath, target_path)
                     self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", "Not Invoice", target_path))
                     self.record_document_history(document_hash, False, True, bool(should_print), os.path.basename(target_path), target_path)
                 else:
@@ -1827,7 +1909,7 @@ class EmailProcessor:
                 if os.path.exists(filepath):
                     os.remove(filepath)
             else:
-                os.rename(filepath, new_filepath)
+                self.move_file(filepath, new_filepath)
             new_name = os.path.basename(new_filepath)
             self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", new_name, new_filepath))
             self.log(f"Created new invoice file {new_name} -- {self.current_date} {self.current_time}", tag="lgreen")
@@ -2079,13 +2161,10 @@ class EmailProcessor:
     def log(self, *args, tag=None, send_email=False, write=True, console=True):
         message = " ".join(str(a) for a in args)
 
-        # Disk + network are thread-safe; do them here.
+        # Disk writes go through the background log writer (newest at top);
+        # network alerts are thread-safe and run here.
         if write:
-            try:
-                with open(config["LOG_FILE"], "a", encoding="utf-8") as f:
-                    f.write(message + "\n")
-            except OSError as e:
-                print(f"-log file error: {e}")
+            self._write_log_file(message + "\n")
         if send_email and tag == "red":
             threading.Thread(target=self.send_email, args=(message,), daemon=True).start()
 
@@ -2096,6 +2175,243 @@ class EmailProcessor:
             self.root.after(0, self._log_to_widget, message, tag)
         except (RuntimeError, tk.TclError):
             pass
+
+    # Log file -----------------------------------------------------------------
+    # The log file is written newest-first. Prepending means rewriting the whole
+    # file, so writes are handed to one background thread that batches whatever
+    # has queued up and rewrites the file once per batch, keeping the GUI and
+    # email workers from waiting on the network drive.
+    LOG_VIEW_MAX_LINES = 5000
+
+    def _start_log_writer(self):
+        self._log_queue = queue.Queue()
+        self._log_view_pending = queue.Queue()  # written text waiting for the Log tab
+        self._log_view_lock = threading.Lock()
+        self._log_writer = threading.Thread(
+            target=self._log_writer_loop, daemon=True, name="log-writer")
+        self._log_writer.start()
+
+    def _write_log_file(self, text):
+        log_queue = getattr(self, "_log_queue", None)
+        if log_queue is not None and self._log_writer.is_alive():
+            log_queue.put(text)
+        else:
+            self._prepend_to_log_file(text)
+
+    def _log_writer_loop(self):
+        stop = False
+        while not stop:
+            item = self._log_queue.get()
+            if item is None:
+                break
+            batch = [item]
+            while True:
+                try:
+                    item = self._log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    stop = True
+                    break
+                batch.append(item)
+            # Queue order is oldest-first; reverse so the newest block is on top.
+            # Each block stays intact, so multi-line tracebacks still read normally.
+            text = "".join(reversed(batch))
+            # The lock keeps a Log tab reload from reading this text from disk
+            # and then also receiving it again through the pending queue.
+            with self._log_view_lock:
+                if self._prepend_to_log_file(text):
+                    # Never touch Tk from this thread; process_queue drains this.
+                    self._log_view_pending.put(text)
+
+    def _stop_log_writer(self, timeout=3):
+        writer = getattr(self, "_log_writer", None)
+        if writer is not None and writer.is_alive():
+            self._log_queue.put(None)
+            writer.join(timeout=timeout)
+
+    # Every newest-first log file ends with this line. A file without it was
+    # written by an older Pewter (oldest-first) and is reordered once.
+    LOG_FOOTER_PREFIX = "===== Pewter log: newest entries at the top"
+
+    def _log_footer(self, note):
+        return f"{self.LOG_FOOTER_PREFIX} ({note} {datetime.now():%Y-%m-%d %H:%M}) =====\n"
+
+    def _is_newest_first_log(self, text):
+        return self.LOG_FOOTER_PREFIX in text[-400:]
+
+    @staticmethod
+    def _reverse_legacy_log(text):
+        """Flip an oldest-first log to newest-first, keeping multi-line entries
+        (tracebacks and indented continuation lines) together and in order."""
+        groups = []
+        in_traceback = False   # inside a traceback, waiting for its final error line
+        after_traceback = False  # traceback just ended; its trailing blank line belongs to it
+        for line in text.splitlines(keepends=True):
+            if not line.endswith("\n"):
+                line += "\n"
+            body = line.rstrip("\r\n")
+            attach = False
+            if groups:
+                if body.startswith("Traceback (most recent call last)"):
+                    attach, in_traceback = True, True
+                elif in_traceback:
+                    attach = True
+                    if body and body[:1] not in (" ", "\t"):
+                        in_traceback, after_traceback = False, True  # e.g. "OSError: ..."
+                        groups[-1].append(line)
+                        continue
+                elif body and body[:1] in (" ", "\t"):
+                    attach = True
+                elif not body and after_traceback:
+                    attach = True
+            after_traceback = False
+            if attach:
+                groups[-1].append(line)
+            else:
+                groups.append([line])
+        return "".join("".join(group) for group in reversed(groups))
+
+    def _archive_log_path(self, path):
+        folder = os.path.dirname(path)
+        stem, ext = os.path.splitext(os.path.basename(path))
+        base = os.path.join(folder, f"{stem} until {datetime.now():%Y-%m-%d}")
+        candidate = f"{base}{ext or '.txt'}"
+        counter = 2
+        while os.path.exists(candidate):
+            candidate = f"{base} ({counter}){ext or '.txt'}"
+            counter += 1
+        return candidate
+
+    def _prepend_to_log_file(self, text):
+        path = str(config.get("LOG_FILE", "") or "").strip()
+        if not path:
+            return False
+        try:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    existing = f.read()
+            except FileNotFoundError:
+                existing = ""
+                folder = os.path.dirname(path)
+                if folder:
+                    os.makedirs(folder, exist_ok=True)
+
+            # One-time conversion of a log written oldest-first by older versions.
+            if existing.strip() and not self._is_newest_first_log(existing):
+                existing = self._reverse_legacy_log(existing) + self._log_footer("older entries reordered")
+                self._log_view_needs_reload = True
+
+            # Split off the current log once it reaches the size limit.
+            try:
+                limit_kb = int(config.get("LOG_MAX_SIZE_KB", 1024) or 0)
+            except (TypeError, ValueError):
+                limit_kb = 1024
+            if limit_kb > 0 and len(existing.encode("utf-8")) >= limit_kb * 1024:
+                archive_path = self._archive_log_path(path)
+                try:
+                    # "x" never overwrites an existing file.
+                    with open(archive_path, "x", encoding="utf-8") as f:
+                        f.write(existing)
+                    existing = ""
+                    self._log_view_needs_reload = True
+                    print(f"-Log file reached {limit_kb} KB; older entries saved to {archive_path}")
+                except OSError as e:
+                    # Keep writing to the current file and try again next time.
+                    print(f"-Could not split log file: {e}")
+
+            if not existing:
+                existing = self._log_footer("file started")
+
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.write(existing)
+            try:
+                os.replace(tmp_path, path)
+            except OSError:
+                # Some viewers hold the file open in a way that blocks a swap;
+                # fall back to rewriting it in place.
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                    f.write(existing)
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            return True
+        except OSError as e:
+            print(f"-log file error: {e}")
+            return False
+
+    def load_log_view(self):
+        """Reload the Log tab from disk (only the newest LOG_VIEW_MAX_LINES lines)."""
+        if not hasattr(self, "log_view_text"):
+            return
+        path = str(config.get("LOG_FILE", "") or "").strip()
+        self.log_view_path_var.set(path)
+        lines = []
+        truncated = False
+        try:
+            with self._log_view_lock:
+                # Anything already queued for live insertion is in the file too.
+                while True:
+                    try:
+                        self._log_view_pending.get_nowait()
+                    except queue.Empty:
+                        break
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for i, line in enumerate(f):
+                        if i >= self.LOG_VIEW_MAX_LINES:
+                            truncated = True
+                            break
+                        lines.append(line)
+            content = "".join(lines)
+            if truncated:
+                content += f"\n... showing the newest {self.LOG_VIEW_MAX_LINES} lines. Use Open Log to see the full file.\n"
+        except FileNotFoundError:
+            content = f"Log file not found: {path}\n"
+        except OSError as e:
+            content = f"Could not read log file: {e}\n"
+        try:
+            self.log_view_text.config(state=tk.NORMAL)
+            self.log_view_text.delete("1.0", tk.END)
+            self.log_view_text.insert("1.0", content)
+            self.log_view_text.config(state=tk.DISABLED)
+            self.log_view_text.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+    def _prepend_log_view(self, text):
+        """Insert newly written log text at the top of the Log tab."""
+        if self.window_closed or not hasattr(self, "log_view_text"):
+            return
+        view = self.log_view_text
+        try:
+            at_top = view.yview()[0] <= 0.0
+            top_index = view.index("@0,0")
+            view.config(state=tk.NORMAL)
+            view.insert("1.0", text)
+            # Trim the bottom so the view does not grow without bound.
+            line_count = int(view.index("end-1c").split(".")[0])
+            if line_count > self.LOG_VIEW_MAX_LINES:
+                view.delete(f"{self.LOG_VIEW_MAX_LINES + 1}.0", tk.END)
+            view.config(state=tk.DISABLED)
+            if not at_top:
+                # Keep the user's place if they are scrolled down reading.
+                view.yview(f"{top_index} + {text.count(chr(10))} lines")
+        except tk.TclError:
+            pass
+
+    def open_log_file(self):
+        path = str(config.get("LOG_FILE", "") or "").strip()
+        if not path or not os.path.exists(path):
+            messagebox.showerror("Open Log", f"Log file not found:\n{path}")
+            return
+        try:
+            os.startfile(path)
+        except Exception as exc:
+            messagebox.showerror("Open Log", str(exc))
 
     def ui(self, fn, *args, **kwargs):
         try:
@@ -2315,6 +2631,8 @@ class EmailProcessor:
         if self.email_executor is not None:
             self.email_executor.shutdown(wait=False, cancel_futures=False)
             self.email_executor = None
+        # Make sure queued log lines reach the file before exiting.
+        self._stop_log_writer()
         # Destroys tkinter window
         self.root.destroy()
 
