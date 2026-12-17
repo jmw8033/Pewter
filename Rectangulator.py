@@ -1565,6 +1565,11 @@ class RectangulatorHandler:
         return raw
 
     def send_email(self, body, root):  # Sends email to me
+        if root and hasattr(root, "send_alert"):
+            # EmailProcessor sends in the background and applies the
+            # one-email-per-hour alert limit.
+            root.send_alert(body)
+            return
         if root:
             sender_email = f"{root.username}.sndex@gmail.com"
             password = root.password

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import threading
 import hashlib
+import msvcrt
 import shutil
 import traceback
 import win32print
@@ -40,6 +41,83 @@ else:
 with open(os.path.join(BASE_DIR, "config.json")) as f:
     config = json.load(f)
 
+_config_lock = threading.Lock()
+
+
+def save_config():
+    """Write config.json safely.
+
+    The new contents go to a temporary file first and are then swapped in, so
+    a crash or power loss mid-save can never leave a half-written config.json
+    that stops Pewter from starting.
+    """
+    path = os.path.join(BASE_DIR, "config.json")
+    tmp_path = f"{path}.tmp"
+    with _config_lock:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+
+
+LOCK_PATH = os.path.join(BASE_DIR, "Pewter.lock")
+# The lock is taken on one byte far past the text "who is running" note, so a
+# second copy can still read that note to say where Pewter is open.
+_LOCK_OFFSET = 1 << 20
+
+
+def acquire_instance_lock(path=LOCK_PATH):
+    """Take the single-instance lock.
+
+    Uses a Windows byte-range lock, which works across PCs on a network share
+    and is released automatically when the process exits, even after a crash.
+
+    Returns (handle, info) when the lock was taken, (None, "<who has it>") when
+    another copy holds it, or (None, None) if the lock file can't be used at
+    all (Pewter then runs without the check rather than refusing to start).
+    """
+    try:
+        handle = open(path, "a+b")
+    except OSError as exc:
+        print(f"-Could not open instance lock {path}: {exc}")
+        return None, None
+    try:
+        handle.seek(_LOCK_OFFSET)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        try:
+            handle.seek(0)
+            holder = handle.read(300).decode("utf-8", "replace").strip()
+        except OSError:
+            holder = ""
+        handle.close()
+        return None, holder
+    info = (f"{socket.gethostname()} (user {os.environ.get('USERNAME', '?')}, "
+            f"since {datetime.now():%m-%d-%Y %I:%M %p})")
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(info.encode("utf-8"))
+        handle.flush()
+    except OSError:
+        pass
+    return handle, info
+
+
+def release_instance_lock(handle):
+    if handle is None:
+        return
+    try:
+        handle.seek(_LOCK_OFFSET)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    try:
+        handle.close()
+    except OSError:
+        pass
+
 
 # Add new settings without breaking existing config files. Missing values are
 # persisted immediately so they also appear in config.json for external editing.
@@ -70,18 +148,26 @@ for _key, _value in _CONFIG_DEFAULTS.items():
         config[_key] = _value
         _config_changed = True
 if _config_changed:
-    with open(os.path.join(BASE_DIR, "config.json"), "w", encoding="utf-8") as _f:
-        json.dump(config, _f, indent=2)
+    save_config()
 
 
 class RedirectText:
+    """Sends print() output to the Console tab.
 
-    def __init__(self, text_widget):
+    print() can run on any thread, so the write is handed to `post` (the
+    EmailProcessor UI queue) instead of touching the Tk widget directly.
+    """
+
+    def __init__(self, text_widget, post):
         self.text_widget = text_widget
+        self.post = post
 
     def write(self, message):
-        self.text_widget.after(0, self.text_widget.insert, tk.END, message)
-        self.text_widget.after(0, self.text_widget.see, tk.END)  # auto-scroll to the end
+        self.post(self._write, message)
+
+    def _write(self, message):
+        self.text_widget.insert(tk.END, message)
+        self.text_widget.see(tk.END)  # auto-scroll to the end
 
     def flush(self):
         pass
@@ -159,6 +245,23 @@ class EmailProcessor:
 
     def __init__(self, username, password):
         try:
+            # Only one Pewter may run against this folder (and its Gmail account,
+            # archive.db and log) at a time, even across different PCs.
+            self._instance_lock, held_by = acquire_instance_lock()
+            if self._instance_lock is None and held_by is not None:
+                notice = tk.Tk()
+                notice.withdraw()
+                messagebox.showerror(
+                    "Pewter is already running",
+                    f"Pewter is already open on {held_by or 'another computer'}.\n\n"
+                    "Only one copy can run at a time. Close the other copy and try again.\n\n"
+                    "If that computer crashed or lost its network connection, Windows can "
+                    "take a few minutes to notice. Wait a few minutes and try again.",
+                    parent=notice,
+                )
+                notice.destroy()
+                return
+
             # VARIABLES
             socket.setdefaulttimeout(100)  # set default socket timeout
             self.username = username
@@ -177,6 +280,17 @@ class EmailProcessor:
             self.valid_invoice_flags = {} # dictionary to track if an invoice is valid per uid
             self.state_lock = threading.RLock()
             self.email_executor = None
+            # Calls from any thread that need the Tk window; drained on the
+            # main thread by process_queue (see ui()).
+            self._ui_calls = queue.Queue()
+            # Saving, printing and email moves after a review run here, one at
+            # a time and in order, so the window stays responsive.
+            self.filing_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="filing")
+            # Alert-email rate limiting (see send_alert).
+            self._alert_lock = threading.Lock()
+            self._last_alert_time = 0.0
+            self._pending_alerts = []
+            self._alert_timer = None
             self._start_log_writer()
 
             # GUI -----------------------------------------------------------------
@@ -876,8 +990,7 @@ class EmailProcessor:
                     if log_limit != 0 and log_limit < 50:
                         raise ValueError("LOG_MAX_SIZE_KB must be 0 (never split) or at least 50")
                     config.update(new_values)
-                    with open(self.CONFIG_PATH, "w", encoding="utf-8") as f:
-                        json.dump(config, f, indent=2)
+                    save_config()
                     self.TEMPLATE_FOLDER = config.get("TEMPLATE_FOLDER", self.TEMPLATE_FOLDER)
                     self.OCR_TEMPLATE_FOLDER = config.get("OCR_TEMPLATE_FOLDER", self.OCR_TEMPLATE_FOLDER)
                     self.STATEMENT_TEMPLATE_FOLDER = config.get("STATEMENT_TEMPLATE_FOLDER", self.STATEMENT_TEMPLATE_FOLDER)
@@ -1001,8 +1114,8 @@ class EmailProcessor:
             self.log_text_widget.tag_configure("default", lmargin1=5, lmargin2=5, rmargin=5, spacing1=1, spacing3=2)
 
             # Redirect stdout and stderr to the dark developer console.
-            sys.stdout = RedirectText(console_text)
-            sys.stderr = RedirectText(console_text)
+            sys.stdout = RedirectText(console_text, self.ui)
+            sys.stderr = RedirectText(console_text, self.ui)
 
             print("""
 ██████╗ ███████╗██╗    ██╗████████╗███████╗██████╗
@@ -1191,7 +1304,7 @@ class EmailProcessor:
                 transform=self.ax.transAxes, ha="center", va="center", fontsize=8,
                 color=self.palette["pewter"],
             )
-            self.fig.canvas.draw_idle()
+            self.figure.canvas.draw_idle()
         except (tk.TclError, RuntimeError):
             pass
 
@@ -1556,8 +1669,7 @@ class EmailProcessor:
             update_rule("PREFIX_VENDORS", prefix)
         if postfix is not None:
             update_rule("POSTFIX_VENDORS", postfix)
-        with open(self.CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        save_config()
         try:
             self.rectangulator_handler.refresh_config()
         except Exception:
@@ -1606,7 +1718,7 @@ class EmailProcessor:
                 continue
             seen_attachment_names.add(raw_name)
             filename = self.safe_pdf_name(raw_name)
-            if self.TESTING == "test":
+            if subject == "Test":  # same rule queue_testing_mode uses for test emails
                 filename = f"Test_{filename}"
             filepath = os.path.join(self.INVOICE_FOLDER, filename)
             if os.path.commonpath([os.path.abspath(filepath), os.path.abspath(self.INVOICE_FOLDER)]) != os.path.abspath(self.INVOICE_FOLDER):
@@ -1632,7 +1744,7 @@ class EmailProcessor:
             if not has_text:
                 self.log(f"No embedded text found in {filename}; routing to human-confirmed OCR.", tag="yellow")
                 pending.append((filename, filepath, document_hash, True))
-                self.root.after(0, self.flash_taskbar)
+                self.ui(self.flash_taskbar)
                 continue
 
             template_exists = self.rectangulator_handler.check_templates(filepath, self.TEMPLATE_FOLDER, self.root)
@@ -1672,7 +1784,7 @@ class EmailProcessor:
                 if printed:
                     self.record_document_history(document_hash, True, True, True, new_name, new_filepath)
             else:
-                self.root.after(0, self.flash_taskbar)
+                self.ui(self.flash_taskbar)
                 pending.append((filename, filepath, document_hash, False))
 
         with self.state_lock:
@@ -1724,60 +1836,81 @@ class EmailProcessor:
 
     def process_queue(self):
         try:
+            self._drain_ui_calls()
             self._drain_log_view_pending()
-            if not self.gui_queue.empty() and not self.gui_busy:
-                task = self.gui_queue.get()[1:]
-                task_type = task[0]
-                if task_type == "NEW":
-                    mail, subject, filename, filepath = task[1:5]
-                    iid = f"{mail}_{filename}"
-                    if iid not in self.inbox.get_children():
-                        self.inbox.insert(
-                            "", "end", iid=iid,
-                            values=(subject, self.current_date, filename, "No", "No", "", filepath),
-                            tags=("pending",),
-                        )
-                        self._update_queue_count()
-                elif task_type == "STATUS":
-                    _id, status = task[1:3]
-                    if _id not in self.inbox.get_children():
-                        return
-                    item = self.inbox.item(_id)
-                    values = list(item["values"])
-                    if status == "saved":
-                        filename, filepath = task[3:5]
-                        values[2], values[6] = filename, filepath
-                        if filename != "Not Invoice":
-                            values[3] = "Yes"
-                        self.inbox.item(_id, tags=("finished",))
-                    elif status == "printed":
-                        values[4] = "Yes"
-                    elif status == "duplicate":
-                        filepath = task[3] if len(task) > 3 else values[6]
-                        values[3] = "Duplicate"
-                        values[6] = filepath
-                        self.inbox.item(_id, tags=("finished",))
-                    elif status.startswith("Error"):
-                        values[5] = status
-                        self.inbox.item(_id, tags=("error",))
-                    self.inbox.item(_id, values=values)
-                elif task_type == "REMOVE":
-                    _id = task[1]
-                    if _id in self.inbox.get_children():
-                        self.inbox.delete(_id)
-                        self._update_queue_count()
-                elif task_type == "RECTANGULATE":
-                    self.gui_busy = True
-                    mail, filename, filepath, testing, document_hash, ocr_mode = task[1:7]
-                    self.root.after(
-                        0, lambda m=mail, n=filename, p=filepath, t=testing, h=document_hash, o=ocr_mode:
-                        self.handle_rectangulator(m, n, p, t, h, o)
-                    )
+            if not self.gui_queue.empty():
+                # While a review is open only the next review has to wait; queue
+                # rows and status updates (e.g. from background filing) still flow.
+                # RECTANGULATE has the lowest priority, so if it is first in line
+                # nothing else is waiting.
+                next_is_review = self.gui_queue.queue[0][1] == "RECTANGULATE"
+                if not (self.gui_busy and next_is_review):
+                    self._handle_gui_task(self.gui_queue.get()[1:])
         finally:
             self.root.after(100, self.process_queue)
 
+    def _handle_gui_task(self, task):
+        task_type = task[0]
+        if task_type == "NEW":
+            mail, subject, filename, filepath = task[1:5]
+            iid = f"{mail}_{filename}"
+            if iid not in self.inbox.get_children():
+                self.inbox.insert(
+                    "", "end", iid=iid,
+                    values=(subject, self.current_date, filename, "No", "No", "", filepath),
+                    tags=("pending",),
+                )
+                self._update_queue_count()
+        elif task_type == "STATUS":
+            _id, status = task[1:3]
+            if _id not in self.inbox.get_children():
+                return
+            item = self.inbox.item(_id)
+            values = list(item["values"])
+            if status == "saved":
+                filename, filepath = task[3:5]
+                values[2], values[6] = filename, filepath
+                if filename != "Not Invoice":
+                    values[3] = "Yes"
+                self.inbox.item(_id, tags=("finished",))
+            elif status == "printed":
+                values[4] = "Yes"
+            elif status == "duplicate":
+                filepath = task[3] if len(task) > 3 else values[6]
+                values[3] = "Duplicate"
+                values[6] = filepath
+                self.inbox.item(_id, tags=("finished",))
+            elif status.startswith("Error"):
+                values[5] = status
+                self.inbox.item(_id, tags=("error",))
+            self.inbox.item(_id, values=values)
+        elif task_type == "REMOVE":
+            _id = task[1]
+            if _id in self.inbox.get_children():
+                self.inbox.delete(_id)
+                self._update_queue_count()
+        elif task_type == "RECTANGULATE":
+            self.gui_busy = True
+            mail, filename, filepath, testing, document_hash, ocr_mode = task[1:7]
+            self.root.after(
+                0, lambda m=mail, n=filename, p=filepath, t=testing, h=document_hash, o=ocr_mode:
+                self.handle_rectangulator(m, n, p, t, h, o)
+            )
+
+    def _submit_filing(self, fn, *args):
+        """Run fn on the background filing worker (one job at a time, in order)."""
+        try:
+            self.filing_executor.submit(fn, *args)
+        except RuntimeError:  # worker already shut down (Pewter is closing)
+            fn(*args)
+
     def handle_rectangulator(self, mail, filename, filepath, testing, document_hash=None, ocr_mode=False):
-        counted = False
+        """Main-thread part of handling one queued PDF: the review itself.
+
+        Everything after the review (moving the file, printing, updating the
+        history and moving the email) is handed to the filing worker so a slow
+        network drive, printer or Gmail connection can't freeze the window.
+        """
         inbox_item_id = f"{mail}_{filename}"
         try:
             # Native text templates may have been created while this invoice waited
@@ -1785,22 +1918,9 @@ class EmailProcessor:
             if not ocr_mode and testing is False:
                 template_exists = self.rectangulator_handler.check_templates(filepath, self.TEMPLATE_FOLDER, self.root)
                 if template_exists and template_exists[0] != "SPLIT_PDF":
-                    desired = template_exists[0]
-                    new_filepath, duplicate_on_disk = self.resolve_destination(desired, document_hash)
-                    if duplicate_on_disk:
-                        if os.path.exists(filepath):
-                            os.remove(filepath)
-                    else:
-                        self.move_file(filepath, new_filepath)
-                    new_name = os.path.basename(new_filepath)
-                    self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", new_name, new_filepath))
-                    self.valid_invoice_flags[mail] = True
-                    self.record_document_history(document_hash, True, True, False, new_name, new_filepath)
-                    printed = True if duplicate_on_disk else self.print_invoice(new_filepath, inbox_item_id)
-                    if printed:
-                        self.record_document_history(document_hash, True, True, True, new_name, new_filepath)
-                    self.finish_pdf(mail)
-                    counted = True
+                    self._submit_filing(
+                        self._file_with_template, mail, filepath, inbox_item_id,
+                        document_hash, template_exists[0])
                     return
 
             return_list = self.rectangulator_handler.rectangulate(
@@ -1810,8 +1930,47 @@ class EmailProcessor:
                 statement_template_folder=self.STATEMENT_TEMPLATE_FOLDER,
             )
             print(f"-rectangulator returned: {return_list}")
+            self._submit_filing(
+                self._file_reviewed_document, mail, filename, filepath, testing,
+                document_hash, inbox_item_id, return_list, self.AWAY_MODE)
+        except Exception as e:
+            self.log(f"Rectangulator failed for '{filename}': {e}\n{traceback.format_exc()}", tag="red", send_email=True)
+            self._submit_filing(self.finish_pdf, mail)
+        finally:
+            self.gui_busy = False
+            try:
+                self.root.after(25, self._show_preview_idle)
+            except tk.TclError:
+                pass
 
-            if self.AWAY_MODE:
+    def _file_with_template(self, mail, filepath, inbox_item_id, document_hash, desired):
+        """Filing worker: save and print a PDF a text template now recognizes."""
+        try:
+            new_filepath, duplicate_on_disk = self.resolve_destination(desired, document_hash)
+            if duplicate_on_disk:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+            else:
+                self.move_file(filepath, new_filepath)
+            new_name = os.path.basename(new_filepath)
+            self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", new_name, new_filepath))
+            self.valid_invoice_flags[mail] = True
+            self.record_document_history(document_hash, True, True, False, new_name, new_filepath)
+            printed = True if duplicate_on_disk else self.print_invoice(new_filepath, inbox_item_id)
+            if printed:
+                self.record_document_history(document_hash, True, True, True, new_name, new_filepath)
+        except Exception as e:
+            self.log(f"Filing failed for '{os.path.basename(filepath)}': {e}\n{traceback.format_exc()}",
+                     tag="red", send_email=True)
+        finally:
+            self.finish_pdf(mail)
+
+    def _file_reviewed_document(self, mail, filename, filepath, testing, document_hash,
+                                inbox_item_id, return_list, away_mode):
+        """Filing worker: act on the result of a finished review."""
+        counted = False
+        try:
+            if away_mode:
                 self.gui_queue.put((0, "STATUS", inbox_item_id, "saved", f"Away Mode - {filename}", "None"))
                 with self.state_lock:
                     self.remaining_pdfs.pop(mail, None)
@@ -1922,15 +2081,10 @@ class EmailProcessor:
             self.finish_pdf(mail)
             counted = True
         except Exception as e:
-            self.log(f"Rectangulator failed for '{filename}': {e}\n{traceback.format_exc()}", tag="red", send_email=True)
+            self.log(f"Filing failed for '{filename}': {e}\n{traceback.format_exc()}", tag="red", send_email=True)
         finally:
             if not counted:
                 self.finish_pdf(mail)
-            self.gui_busy = False
-            try:
-                self.root.after(25, self._show_preview_idle)
-            except tk.TclError:
-                pass
 
     def finish_pdf(self, mail):
         with self.state_lock:
@@ -2069,19 +2223,49 @@ class EmailProcessor:
                 if msg:
                     subject = msg.get("Subject", "Unknown")
                 imap.select(og_label)
-                success = imap.uid("COPY", mail, label)
-                if success[0] != "OK":
-                    self.log(f"Error copying email '{subject}': {success[1]}", tag="red", send_email=True)
+                moved = self._uid_move(imap, mail, label)
+                if moved is None:
+                    # Server has no MOVE command: copy, flag deleted, expunge.
+                    success = imap.uid("COPY", mail, label)
+                    if success[0] != "OK":
+                        self.log(f"Error copying email '{subject}': {success[1]}", tag="red", send_email=True)
+                        return False
+                    imap.uid("STORE", mail, "+FLAGS", "(\\Deleted)")
+                    imap.expunge()
+                elif moved[0] != "OK":
+                    self.log(f"Error moving email '{subject}': {moved[1]}", tag="red", send_email=True)
                     return False
-                imap.uid("STORE", mail, "+FLAGS", "(\\Deleted)")
-                imap.expunge()
             self.log(f"Moved email '{subject}' from {og_label} to {label}.", tag="blue")
             return True
         except Exception as e:
             self.log(f"Transfer failed for '{subject}': {e}\n{traceback.format_exc()}", tag="red", send_email=True)
             return False
 
-    def send_email(self, body):  # Sends email to me
+    _move_supported = None  # learned on first use: does the server accept UID MOVE?
+
+    def _uid_move(self, imap, mail, label):
+        """Move one message with a single UID MOVE (RFC 6851), which Gmail supports.
+
+        Unlike copy + delete + expunge, a move can't leave the email copied but
+        not removed if the connection drops part-way. Returns the server
+        response, or None if the server doesn't support MOVE (caller falls back).
+        """
+        if self._move_supported is False:
+            return None
+        try:
+            result = imap.uid("MOVE", mail, label)
+        except imaplib.IMAP4.abort:
+            raise  # connection problem, not a missing command
+        except imaplib.IMAP4.error as exc:
+            if self._move_supported is None:
+                self._move_supported = False
+                print(f"-Server rejected UID MOVE ({exc}); using copy + delete instead.")
+                return None
+            raise
+        self._move_supported = True
+        return result
+
+    def send_email(self, body, subject="Alert"):  # Sends email to me; use send_alert for alerts
         sender_email = f"{self.username}.sndex@gmail.com"
         try:
             if self.TESTING:
@@ -2089,7 +2273,7 @@ class EmailProcessor:
 
             # Create a multipart message and set headers
             message = MIMEMultipart()
-            message["Subject"] = "Alert"
+            message["Subject"] = subject
             message["From"] = sender_email
             message["To"] = config["RECEIVER_EMAIL"]
             message.attach(MIMEText(body, "plain"))
@@ -2166,15 +2350,52 @@ class EmailProcessor:
         if write:
             self._write_log_file(message + "\n")
         if send_email and tag == "red":
-            threading.Thread(target=self.send_email, args=(message,), daemon=True).start()
+            self.send_alert(message)
 
         # Widget access must run on the main thread.
         if not console:
             return
-        try:
-            self.root.after(0, self._log_to_widget, message, tag)
-        except (RuntimeError, tk.TclError):
-            pass
+        self.ui(self._log_to_widget, message, tag)
+
+    # Alert emails -------------------------------------------------------------
+    # The first alert goes out right away. Anything else within the next hour is
+    # collected and sent as one summary email when the hour is up, so an outage
+    # (e.g. Gmail refusing the password on every reconnect) can't flood the inbox.
+    ALERT_COOLDOWN_SECONDS = 3600
+    ALERT_SUMMARY_MAX_ITEMS = 50
+
+    def send_alert(self, message):
+        if self.TESTING:  # Testing mode never emails (matches send_email)
+            return
+        now = time.time()
+        with self._alert_lock:
+            if not self._pending_alerts and now - self._last_alert_time >= self.ALERT_COOLDOWN_SECONDS:
+                self._last_alert_time = now
+                send_now = True
+            else:
+                send_now = False
+                self._pending_alerts.append(f"[{self.current_date} {self.current_time}] {message}")
+                if self._alert_timer is None:
+                    delay = max(1.0, self._last_alert_time + self.ALERT_COOLDOWN_SECONDS - now)
+                    self._alert_timer = threading.Timer(delay, self._send_alert_summary)
+                    self._alert_timer.daemon = True
+                    self._alert_timer.start()
+        if send_now:
+            threading.Thread(target=self.send_email, args=(message,), daemon=True).start()
+
+    def _send_alert_summary(self):
+        with self._alert_lock:
+            items, self._pending_alerts = self._pending_alerts, []
+            self._alert_timer = None
+            self._last_alert_time = time.time()
+        if not items:
+            return
+        shown = items[:self.ALERT_SUMMARY_MAX_ITEMS]
+        body = (f"Pewter raised {len(items)} more alert(s) in the last hour "
+                "(alerts are limited to one email per hour):\n\n" + "\n\n".join(shown))
+        if len(items) > len(shown):
+            body += f"\n\n...and {len(items) - len(shown)} more. See the log file for details."
+        self.send_email(body, subject="Alert summary")
 
     # Log file -----------------------------------------------------------------
     # The log file is written newest-first. Prepending means rewriting the whole
@@ -2414,10 +2635,26 @@ class EmailProcessor:
             messagebox.showerror("Open Log", str(exc))
 
     def ui(self, fn, *args, **kwargs):
-        try:
-            self.root.after(0, lambda: fn(*args, **kwargs))
-        except (RuntimeError, tk.TclError):
-            pass
+        """Run fn on the main (Tk) thread. Safe to call from any thread.
+
+        Calls are queued and run by process_queue. Background threads never
+        touch Tk directly: a direct cross-thread Tk call blocks until the main
+        thread is free, which can freeze Pewter if the main thread is busy.
+        """
+        self._ui_calls.put((fn, args, kwargs))
+
+    def _drain_ui_calls(self, limit=500):
+        for _ in range(limit):
+            try:
+                fn, args, kwargs = self._ui_calls.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fn(*args, **kwargs)
+            except tk.TclError:
+                pass
+            except Exception:
+                sys.__stderr__ and sys.__stderr__.write(traceback.format_exc())
 
     def _log_to_widget(self, message, tag):
         if self.window_closed:
@@ -2480,7 +2717,6 @@ class EmailProcessor:
         while index:
             self.log_text_widget.delete(index, f"{index}+{len(message) + 23}c")  # +1 for new line, +22 for date-time
             index = self.log_text_widget.search(message, "1.0", tk.END)
-            self.root.update()
 
     def resolve_errors(self):  # Moves error emails back to inbox
         try:
@@ -2620,7 +2856,6 @@ class EmailProcessor:
         self.log("Disconnecting...", tag="red")
         self.window_closed = True
         self.save_crash_counter()
-        self.archive_all()  # Archive all inbox items
 
         # Disconnect imaps if running
         if self.processor_thread:
@@ -2631,10 +2866,40 @@ class EmailProcessor:
         if self.email_executor is not None:
             self.email_executor.shutdown(wait=False, cancel_futures=False)
             self.email_executor = None
+
+        # Let background filing (saving, printing, email moves) finish so nothing
+        # is left half-done. The window is hidden meanwhile.
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+        self.filing_executor.shutdown(wait=True)
+        # Apply the queue-row updates filing posted, so finished rows get archived.
+        while True:
+            try:
+                item = self.gui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[1] != "RECTANGULATE":
+                try:
+                    self._handle_gui_task(item[1:])
+                except tk.TclError:
+                    pass
+        self.archive_all()  # Archive all inbox items
+
+        # Send any alerts still waiting for the hourly summary.
+        with self._alert_lock:
+            timer, self._alert_timer = self._alert_timer, None
+        if timer is not None:
+            timer.cancel()
+            self._send_alert_summary()
+
         # Make sure queued log lines reach the file before exiting.
         self._stop_log_writer()
         # Destroys tkinter window
         self.root.destroy()
+        release_instance_lock(self._instance_lock)
+        self._instance_lock = None
 
     def flash_taskbar(self):  # Flash icon in taskbar
         # Code from stack overflow
@@ -2653,8 +2918,7 @@ class EmailProcessor:
     def save_crash_counter(self): # Overwrites date in config
         try:
             config["LAST_CRASH_DATE"] = self.last_crash_date
-            with open(os.path.join(BASE_DIR, "config.json"), "w") as f:
-                json.dump(config, f, indent=2)
+            save_config()
         except Exception as e:
             print(f"-what happened {str(e)}")
 
